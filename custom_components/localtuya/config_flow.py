@@ -120,7 +120,8 @@ NO_ADDITIONAL_ENTITIES = "no_additional_entities"
 SELECTED_DEVICE = "selected_device"
 EXPORT_CONFIG = "export_config"
 
-CLOUD_REFRESH_TIMEOUT = 15.0
+CLOUD_REFRESH_TIMEOUT = 45.0
+CLOUD_REFRESH_TIMEOUT_CACHED = 6.0
 
 TUYA_CATEGORY = "category"
 
@@ -638,12 +639,18 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
             _LOGGER.debug("Cloud device refresh failed; using cached devices")
 
     async def _async_wait_for_cloud_refresh(self) -> None:
-        """Wait briefly for the prefetch without cancelling it on timeout."""
+        """Wait longer for names on first use, without cancelling the prefetch."""
         if self.config_entry.data.get(CONF_NO_CLOUD, True):
             return
+        # With cached names, give the refresh the same window as LAN discovery.
+        timeout = (
+            CLOUD_REFRESH_TIMEOUT_CACHED
+            if self.cloud_data.device_list
+            else CLOUD_REFRESH_TIMEOUT
+        )
         task = self._start_cloud_refresh()
         try:
-            await asyncio.wait_for(asyncio.shield(task), CLOUD_REFRESH_TIMEOUT)
+            await asyncio.wait_for(asyncio.shield(task), timeout)
         except TimeoutError:
             _LOGGER.debug("Cloud device refresh timed out; using cached devices")
 

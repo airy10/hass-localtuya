@@ -61,10 +61,12 @@ def picker_options(flow):
 
 @pytest.mark.parametrize("prefetch", [False, True], ids=["fresh", "prefetched"])
 async def test_add_device_waits_for_active_discovery_and_slow_cloud(
-    add_device_flow, prefetch
+    add_device_flow, monkeypatch, prefetch
 ):
     """Show a solicited device only once its cloud name is available."""
     flow, cloud, discovery = add_device_flow
+    monkeypatch.setattr(config_flow, "CLOUD_REFRESH_TIMEOUT_CACHED", 0.01)
+    monkeypatch.setattr(config_flow, "CLOUD_REFRESH_TIMEOUT", 0.25)
     refresh_started = asyncio.Event()
     allow_refresh = asyncio.Event()
     discovery_started = asyncio.Event()
@@ -95,7 +97,7 @@ async def test_add_device_waits_for_active_discovery_and_slow_cloud(
             asyncio.gather(refresh_started.wait(), discovery_started.wait()), timeout=1
         )
         allow_discovery.set()
-        done, _ = await asyncio.wait({form_task}, timeout=0.01)
+        done, _ = await asyncio.wait({form_task}, timeout=0.03)
         assert not done
         flow.async_show_form.assert_not_called()
     finally:
@@ -111,14 +113,17 @@ async def test_add_device_waits_for_active_discovery_and_slow_cloud(
     assert flow.discovered_devices is not discovery_result
 
 
+@pytest.mark.parametrize("cached", [True, False], ids=["cached", "empty"])
 async def test_cloud_refresh_timeout_keeps_prefetch_running(
-    add_device_flow, monkeypatch
+    add_device_flow, monkeypatch, cached
 ):
-    """Show cached names after the timeout and let the prefetch finish afterwards."""
+    """Show the form at the cache-specific deadline without stopping the refresh."""
     flow, cloud, _ = add_device_flow
-    cloud.device_list = {DEVICE_ID: {CONF_NAME: "Cached plug"}}
+    if cached:
+        cloud.device_list = {DEVICE_ID: {CONF_NAME: "Cached plug"}}
     allow_refresh = asyncio.Event()
-    monkeypatch.setattr(config_flow, "CLOUD_REFRESH_TIMEOUT", 0.01)
+    monkeypatch.setattr(config_flow, "CLOUD_REFRESH_TIMEOUT_CACHED", 0.01)
+    monkeypatch.setattr(config_flow, "CLOUD_REFRESH_TIMEOUT", 0.25)
 
     async def refresh():
         """Publish a new name only when released by the test."""
@@ -126,9 +131,15 @@ async def test_cloud_refresh_timeout_keeps_prefetch_running(
         cloud.device_list = {DEVICE_ID: {CONF_NAME: DEVICE_NAME}}
 
     cloud.async_get_devices_list.side_effect = refresh
+    form_task = asyncio.create_task(flow.async_step_add_device())
     try:
-        await asyncio.wait_for(flow.async_step_add_device(), timeout=1)
-        assert picker_options(flow)[DEVICE_ID] == f"Cached plug ({DEVICE_IP})"
+        if not cached:
+            done, _ = await asyncio.wait({form_task}, timeout=0.03)
+            assert not done
+        await asyncio.wait_for(form_task, timeout=0.1 if cached else 1)
+        expected_name = "Cached plug" if cached else DEVICE_ID
+        assert picker_options(flow)[DEVICE_ID] == f"{expected_name} ({DEVICE_IP})"
+        assert not flow._cloud_refresh_task.done()
     finally:
         allow_refresh.set()
         await asyncio.wait_for(flow._cloud_refresh_task, timeout=1)
