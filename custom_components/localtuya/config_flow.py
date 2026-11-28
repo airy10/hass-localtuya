@@ -120,6 +120,8 @@ NO_ADDITIONAL_ENTITIES = "no_additional_entities"
 SELECTED_DEVICE = "selected_device"
 EXPORT_CONFIG = "export_config"
 
+CLOUD_REFRESH_TIMEOUT = 15.0
+
 TUYA_CATEGORY = "category"
 
 # Using list method so we can translate options.
@@ -494,6 +496,7 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
         self.entities = []
         self.use_template = False
         self.template_device = None
+        self._cloud_refresh_task: asyncio.Task[None] | None = None
 
     @property
     def localtuya_data(self) -> HassLocalTuyaData:
@@ -513,9 +516,8 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
         # BLE requires cloud API (Q2 decision): hide BLE add if no cloud.
         if self.config_entry.data.get(CONF_NO_CLOUD, True):
             configure_menu.pop(configure_menu.index("add_ble_device"))
-
-        if not self.config_entry.data.get(CONF_NO_CLOUD, True):
-            self.hass.async_create_task(self.cloud_data.async_get_devices_list())
+        else:
+            self._start_cloud_refresh()
 
         return self.async_show_menu(step_id="init", menu_options=configure_menu)
 
@@ -620,9 +622,40 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
             description_placeholders=placeholders,
         )
 
+    def _start_cloud_refresh(self) -> asyncio.Task[None]:
+        """Start the cloud prefetch once for this flow."""
+        if self._cloud_refresh_task is None:
+            self._cloud_refresh_task = self.hass.async_create_task(
+                self._async_refresh_cloud_devices()
+            )
+        return self._cloud_refresh_task
+
+    async def _async_refresh_cloud_devices(self) -> None:
+        """Refresh the cloud inventory without exposing errors from background work."""
+        try:
+            await self.cloud_data.async_get_devices_list()
+        except Exception:
+            _LOGGER.debug("Cloud device refresh failed; using cached devices")
+
+    async def _async_wait_for_cloud_refresh(self) -> None:
+        """Wait briefly for the prefetch without cancelling it on timeout."""
+        if self.config_entry.data.get(CONF_NO_CLOUD, True):
+            return
+        task = self._start_cloud_refresh()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), CLOUD_REFRESH_TIMEOUT)
+        except TimeoutError:
+            _LOGGER.debug("Cloud device refresh timed out; using cached devices")
+
+    async def _async_discover_devices(self) -> tuple[dict[str, dict], dict[str, str]]:
+        """Solicit LAN devices with the running listener or a one-shot listener."""
+        discovery = self.hass.data.get(DOMAIN, {}).get(DATA_DISCOVERY)
+        if discovery is None:
+            return await discover_devices(self.hass)
+        return await discovery.async_discover(self.hass), {}
+
     async def async_step_add_device(self, user_input=None):
-        """Handle adding a new device."""
-        # Use cache if available or fallback to manual discovery
+        """Handle adding a new device after discovery and cloud refresh."""
         self.editing_device = False
         self.selected_device = None
         errors = {}
@@ -661,19 +694,11 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
 
             return await self.async_step_configure_device()
 
-        self.discovered_devices = {}
-        data = self.hass.data.get(DOMAIN)
-
-        if data and DATA_DISCOVERY in data:
-            self.discovered_devices = data[DATA_DISCOVERY].devices
-        else:
-            self.discovered_devices, errors = await discover_devices()
-
-        allDevices = mergeDevicesList(
-            self.discovered_devices, self.cloud_data.device_list
+        _, (discovered_devices, errors) = await asyncio.gather(
+            self._async_wait_for_cloud_refresh(), self._async_discover_devices()
         )
-
-        self.discovered_devices = allDevices
+        cloud_devices = self.cloud_data.device_list
+        self.discovered_devices = mergeDevicesList(discovered_devices, cloud_devices)
         devices = {}
         # To avoid duplicated entities we will get all devices in every hub.
         entries = self.hass.config_entries.async_entries(DOMAIN)
@@ -682,7 +707,7 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
             for devID in entry.data[CONF_DEVICES].keys():
                 configured_Devices.append(devID)
 
-        for dev_id, dev in allDevices.items():
+        for dev_id, dev in self.discovered_devices.items():
             if dev_id not in configured_Devices:
                 if dev.get(CONF_NODE_ID, None) is not None:
                     devices[dev_id] = "Sub Device"
@@ -691,7 +716,7 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
 
         return self.async_show_form(
             step_id="add_device",
-            data_schema=devices_schema(devices, self.cloud_data.device_list),
+            data_schema=devices_schema(devices, cloud_devices),
             errors=errors,
         )
 
@@ -1444,12 +1469,14 @@ async def setup_localtuya_devices(
     return devices, fails
 
 
-async def discover_devices() -> tuple[dict[str, dict], dict[str, str]]:
-    """Start discovering Tuya devices within the network"""
+async def discover_devices(
+    hass: HomeAssistant,
+) -> tuple[dict[str, dict], dict[str, str]]:
+    """Discover Tuya devices with a one-shot listener and map errors to form errors."""
     errors = {}
     discovered_devices = {}
     try:
-        discovered_devices = await discover()
+        discovered_devices = await discover(hass)
     except OSError as ex:
         if ex.errno == errno.EADDRINUSE:
             errors["base"] = "address_in_use"
