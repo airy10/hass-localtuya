@@ -3,7 +3,7 @@
   "name": "Local Tuya",
   "codeowners": [],
   "config_flow": true,
-  "dependencies": ["bluetooth"],
+  "dependencies": ["bluetooth", "network"],
   "bluetooth": [
     {
       "connectable": true,
