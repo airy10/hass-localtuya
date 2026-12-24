@@ -28,6 +28,8 @@ from Crypto.Cipher import AES
 from .const import (
     CHARACTERISTIC_NOTIFY,
     CHARACTERISTIC_WRITE,
+    DEVICE_INFO_REQUESTS,
+    DEVICE_INFO_WAIT_TIMEOUT,
     GATT_MTU,
     MANUFACTURER_DATA_ID,
     MAX_INPUT_LENGTH,
@@ -40,6 +42,7 @@ from .const import (
 from ...const import DPType
 
 from .exceptions import (
+    TuyaBLEConnectionLostError,
     TuyaBLEDataCRCError,
     TuyaBLEDataFormatError,
     TuyaBLEDataLengthError,
@@ -52,6 +55,8 @@ _LOGGER = logging.getLogger(__name__)
 
 
 BLEAK_EXCEPTIONS = (*BLEAK_RETRY_EXCEPTIONS, OSError)
+
+CLIENT_RELEASE_TIMEOUT = 10
 
 # Default work_mode enum values, used when the cloud provides no usable
 # values for the dp (music-light firmware often omits them). Verified
@@ -324,9 +329,16 @@ class TuyaBLEDevice:
 
         self._is_paired = False
 
+        # Index into DEVICE_INFO_REQUESTS, kept once the device answered it.
+        self._device_info_request = 0
+        self._device_info_answered = False
+        # Client being closed on purpose after a failed handshake.
+        self._releasing_client: BleakClientWithServiceCache | None = None
+
         self._input_buffer: bytearray | None = None
         self._input_expected_packet_num = 0
         self._input_expected_length = 0
+        self._last_fragment: bytes | None = None
         self._input_expected_responses: dict[int, asyncio.Future[int] | None] = {}
         # self._input_future: asyncio.Future[int] | None = None
         self._reconnect_task: asyncio.Task | None = None
@@ -728,8 +740,17 @@ class TuyaBLEDevice:
 
     def _disconnected(self, client: BleakClientWithServiceCache) -> None:
         """Disconnected callback."""
+        if client is self._releasing_client or (
+            self._client is not None and client is not self._client
+        ):
+            # A late callback of an already replaced client must not tear down
+            # the connection that is in use now.
+            _LOGGER.debug("%s: Ignoring disconnect of an old client", self.address)
+            return
         was_paired = self._is_paired
         self._is_paired = False
+        self._clean_input()
+        self._fail_pending_responses()
         self._fire_disconnected_callbacks()
         if self._expected_disconnect:
             _LOGGER.debug(
@@ -754,6 +775,101 @@ class TuyaBLEDevice:
                     self.rssi,
                 )
                 self._reconnect_task = asyncio.create_task(self._reconnect())
+
+    def _fail_pending_responses(self) -> None:
+        """Stop waiting for responses that can no longer arrive."""
+        pending = list(self._input_expected_responses.values())
+        self._input_expected_responses.clear()
+        for future in pending:
+            if future and not future.done():
+                future.set_exception(TuyaBLEConnectionLostError())
+                # The waiter may already be gone, e.g. after a failed write.
+                future.exception()
+
+    def _prepare_session(self, client: BleakClientWithServiceCache) -> None:
+        """Start a new session, dropping everything left from the previous one."""
+        self._client = client
+        self._is_paired = False
+        self._session_key = None
+        self._current_seq_num = 1
+        self._last_fragment = None
+        self._clean_input()
+        self._fail_pending_responses()
+
+    async def _release_client(self, client: BleakClientWithServiceCache) -> None:
+        """Close the connection of a failed handshake.
+
+        Only dropping the reference would leave the link open and its
+        notification subscription active. The next connection would then get
+        every notification twice, or not be possible at all.
+        """
+        self._releasing_client = client
+        if self._client is client:
+            self._client = None
+        self._is_paired = False
+        self._clean_input()
+        self._fail_pending_responses()
+        try:
+            async with asyncio.timeout(CLIENT_RELEASE_TIMEOUT):
+                await client.disconnect()
+        except (TimeoutError, EOFError, *BLEAK_EXCEPTIONS):
+            _LOGGER.debug(
+                "%s: Closing the failed connection failed", self.address, exc_info=True
+            )
+        finally:
+            self._releasing_client = None
+
+    async def _handshake(self, client: BleakClientWithServiceCache) -> bool:
+        """Subscribe to notifications, request device info and pair."""
+
+        def notification_handler(sender: int, data: bytearray) -> None:
+            if self._client is client:
+                self._notification_handler(sender, data)
+
+        self._prepare_session(client)
+        step = "starting notifications"
+        try:
+            await client.start_notify(CHARACTERISTIC_NOTIFY, notification_handler)
+
+            step = "Sending device info request"
+            version, payload = DEVICE_INFO_REQUESTS[self._device_info_request]
+            _LOGGER.debug(
+                "%s: Sending device info request, version %s, payload '%s'",
+                self.address,
+                version,
+                payload.hex(),
+            )
+            if not await self._send_packet_while_connected(
+                TuyaBLECode.FUN_SENDER_DEVICE_INFO,
+                payload,
+                0,
+                True,
+                DEVICE_INFO_WAIT_TIMEOUT,
+            ):
+                _LOGGER.error("%s: %s failed", self.address, step)
+                if not self._device_info_answered:
+                    self._device_info_request = (self._device_info_request + 1) % len(
+                        DEVICE_INFO_REQUESTS
+                    )
+                return False
+            self._device_info_answered = True
+
+            step = "Sending pairing request"
+            _LOGGER.debug("%s: %s", self.address, step)
+            if not await self._send_packet_while_connected(
+                TuyaBLECode.FUN_SENDER_PAIR,
+                self._build_pairing_request(),
+                0,
+                True,
+            ):
+                _LOGGER.error("%s: %s failed", self.address, step)
+                return False
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.error("%s: %s failed", self.address, step, exc_info=True)
+            return False
+        return self._client is client and client.is_connected
 
     def _disconnect(self) -> None:
         """Disconnect from device."""
@@ -840,83 +956,13 @@ class TuyaBLEDevice:
                     _LOGGER.debug("%s: unexpected error", self.address, exc_info=True)
                     continue
 
-                if client and client.is_connected:
-                    _LOGGER.debug("%s: Connected; RSSI: %s", self.address, self.rssi)
-                    self._client = client
-                    try:
-                        await self._client.start_notify(
-                            CHARACTERISTIC_NOTIFY, self._notification_handler
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:  # [BLEAK_EXCEPTIONS, BleakNotFoundError]:
-                        self._client = None
-                        _LOGGER.error(
-                            "%s: starting notifications failed",
-                            self.address,
-                            exc_info=True,
-                        )
-                        continue
-                else:
+                if not client or not client.is_connected:
                     continue
 
-                if self._client and self._client.is_connected:
-                    _LOGGER.debug("%s: Sending device info request", self.address)
-                    try:
-                        if not await self._send_packet_while_connected(
-                            TuyaBLECode.FUN_SENDER_DEVICE_INFO,
-                            bytes(0),
-                            0,
-                            True,
-                        ):
-                            self._client = None
-                            _LOGGER.error(
-                                "%s: Sending device info request failed",
-                                self.address,
-                            )
-                            continue
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:  # [BLEAK_EXCEPTIONS, BleakNotFoundError]:
-                        self._client = None
-                        _LOGGER.error(
-                            "%s: Sending device info request failed",
-                            self.address,
-                            exc_info=True,
-                        )
-                        continue
-                else:
-                    continue
-
-                if self._client and self._client.is_connected:
-                    _LOGGER.debug("%s: Sending pairing request", self.address)
-                    try:
-                        if not await self._send_packet_while_connected(
-                            TuyaBLECode.FUN_SENDER_PAIR,
-                            self._build_pairing_request(),
-                            0,
-                            True,
-                        ):
-                            self._client = None
-                            _LOGGER.error(
-                                "%s: Sending pairing request failed",
-                                self.address,
-                            )
-                            continue
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:  # [BLEAK_EXCEPTIONS, BleakNotFoundError]:
-                        self._client = None
-                        _LOGGER.error(
-                            "%s: Sending pairing request failed",
-                            self.address,
-                            exc_info=True,
-                        )
-                        continue
-                else:
-                    continue
-
-                break
+                _LOGGER.debug("%s: Connected; RSSI: %s", self.address, self.rssi)
+                if await self._handshake(client):
+                    break
+                await self._release_client(client)
 
         if self._client:
             if self._client.is_connected:
@@ -1011,7 +1057,11 @@ class TuyaBLEDevice:
         key: bytes
         iv = secrets.token_bytes(16)
         security_flag: bytes
+        version = self._protocol_version
         if code == TuyaBLECode.FUN_SENDER_DEVICE_INFO:
+            # Not the version reported by the device: a request shape that was
+            # answered once has to stay the same for every reconnect.
+            version = DEVICE_INFO_REQUESTS[self._device_info_request][0]
             key = self._login_key
             security_flag = b"\x04"
         else:
@@ -1044,7 +1094,7 @@ class TuyaBLEDevice:
 
             if packet_num == 0:
                 packet += self._pack_int(length)
-                packet += pack(">B", self._protocol_version << 4)
+                packet += pack(">B", version << 4)
 
             data_part = encrypted[
                 pos:pos + GATT_MTU - len(packet)  # fmt: skip
@@ -1094,6 +1144,7 @@ class TuyaBLEDevice:
         data: bytes,
         response_to: int,
         wait_for_response: bool,
+        response_timeout: float = RESPONSE_WAIT_TIMEOUT,
         # retry: int | None = None
     ) -> bool:
         """Send packet to device and optional read response."""
@@ -1124,12 +1175,20 @@ class TuyaBLEDevice:
             await self._int_send_packet_while_connected(packets)
             if future:
                 try:
-                    await asyncio.wait_for(future, RESPONSE_WAIT_TIMEOUT)
+                    await asyncio.wait_for(future, response_timeout)
                 except asyncio.TimeoutError:
                     _LOGGER.error(
                         "%s: timeout receiving response, RSSI: %s",
                         self.address,
                         self.rssi,
+                    )
+                    result = False
+                except TuyaBLEConnectionLostError:
+                    _LOGGER.debug(
+                        "%s: connection lost while waiting for response to #%s %s",
+                        self.address,
+                        seq_num,
+                        code.name,
                     )
                     result = False
             return result
@@ -1495,6 +1554,13 @@ class TuyaBLEDevice:
     def _notification_handler(self, _sender: int, data: bytearray) -> None:
         """Handle notification responses."""
         _LOGGER.debug("%s: Packet received: %s", self.address, data.hex())
+
+        fragment = bytes(data)
+        if fragment == self._last_fragment:
+            # Every message is encrypted with its own random IV, so an identical
+            # fragment is the same notification delivered twice.
+            return
+        self._last_fragment = fragment
 
         pos: int = 0
         packet_num: int

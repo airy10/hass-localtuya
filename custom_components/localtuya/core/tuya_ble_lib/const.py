@@ -17,6 +17,20 @@ MANUFACTURER_DATA_ID = 0x07D0
 
 RESPONSE_WAIT_TIMEOUT = 60
 
+# A device that understands the device info request answers it at once, so a
+# silent one is given up on well before the link supervision timeout.
+DEVICE_INFO_WAIT_TIMEOUT = 10
+
+# Shapes of the device info request: (frame protocol version, payload). Some
+# firmware silently drops the shapes it does not know, so they are tried in turn,
+# each on its own connection, until one is answered. 0x00F3 is the receive
+# capacity announced by the Tuya app.
+DEVICE_INFO_REQUESTS: tuple[tuple[int, bytes], ...] = (
+    (2, b""),
+    (2, b"\x00\xf3"),
+    (3, b""),
+)
+
 
 class TuyaBLECode(Enum):
     FUN_SENDER_DEVICE_INFO = 0x0000
