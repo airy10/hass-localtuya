@@ -1706,7 +1706,8 @@ async def detect_ble_dps(
             data.get(CONF_LOCAL_KEY),
         )
         device = TuyaBLEDevice(manager, ble_device)
-        async with asyncio.timeout(20):
+        # Long enough for every device info request shape to be tried once.
+        async with asyncio.timeout(45):
             await device.initialize()
             await device.update()
         # Datapoints are keyed by numeric dp_id from the wire, so detection

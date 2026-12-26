@@ -38,3 +38,10 @@ class TuyaBLEDeviceError(TuyaBLEError):
 
     def __init__(self, code: int) -> None:
         super().__init__(("BLE deice returned error code %s") % (code))
+
+
+class TuyaBLEConnectionLostError(TuyaBLEError):
+    """Raised when the connection drops before the device responded."""
+
+    def __init__(self) -> None:
+        super().__init__("BLE connection lost before the device responded")
