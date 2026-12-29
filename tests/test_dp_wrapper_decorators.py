@@ -11,7 +11,6 @@ from types import SimpleNamespace
 import pytest
 
 from custom_components.localtuya.const import DictSelector
-from custom_components.localtuya.core.dp_wrappers import RawDPWrapper
 from custom_components.localtuya.core.dp_wrapper_decorators import (
     Base64Utf8RawEventWrapper,
     Base64Utf8StringEventWrapper,
@@ -31,6 +30,10 @@ from custom_components.localtuya.core.dp_wrapper_decorators import (
     SimpleEventEnumWrapper,
     StringColorWrapper,
     TimedCoverMathWrapper,
+)
+from custom_components.localtuya.core.dp_wrappers import (
+    RawDPWrapper,
+    dp_wrapper_by_code,
 )
 
 
@@ -226,6 +229,27 @@ def test_string_color_wrapper_v2_roundtrip():
     encoded = wrapper.encode(4, 100.0, 128)
     assert encoded == "000403e801f6"
     assert wrapper.decode(encoded) == (4, 100.0, 128)
+
+
+@pytest.mark.parametrize("cloud_type", ["Json", "Raw"])
+def test_string_color_wrapper_writes_json_and_raw_spec_dps(cloud_type):
+    """Use local colour strings regardless of the cloud DP type."""
+    device = SimpleNamespace(
+        function={},
+        status_range={
+            "colour_data_v2": {"dp_id": 24, "type": cloud_type, "values": "{}"}
+        },
+        status={"colour_data_v2": "000003e803e8", "24": "000003e803e8"},
+        id="dev1",
+        product_id="prod-1",
+    )
+    inner = dp_wrapper_by_code(device, "colour_data_v2")
+    wrapper = StringColorWrapper(inner, None, upper_brightness=1000)
+
+    assert wrapper.get_update_commands(device, (120, 50.0, 255)) == [
+        {"code": "colour_data_v2", "dp_id": 24, "value": "007801f403e8"}
+    ]
+    assert wrapper.read_device_status(device) == (0, 100.0, 255)
 
 
 def test_string_color_wrapper_rgb_encoded_decode():

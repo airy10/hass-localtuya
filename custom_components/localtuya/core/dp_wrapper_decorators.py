@@ -157,6 +157,19 @@ class DecoratorWrapper[T](DPCodeWrapper[T]):
         """Write a converted value through the inner wrapper."""
         return self._inner.get_update_commands(device, value)
 
+    def _raw_value(self, device: Any) -> Any | None:
+        """Read the raw device value without the inner wrapper's validation."""
+        status = getattr(device, "status", {}) or {}
+        if self.dpcode is not None and self.dpcode in status:
+            return status[self.dpcode]
+        if self.dp_id is not None and str(self.dp_id) in status:
+            return status[str(self.dp_id)]
+        return None
+
+    def _raw_command(self, value: Any) -> list[dict[str, Any]]:
+        """Build an update command without the inner wrapper's validation."""
+        return [{"code": self.dpcode, "dp_id": self.dp_id, "value": value}]
+
     def read_device_status(self, device: Any) -> T | None:
         """Read the inner value and convert to HA."""
         raw = self._read_inner(device)
@@ -195,23 +208,8 @@ class DictSelectorWrapper(DecoratorWrapper[str]):
     def _to_raw(self, value: str) -> Any:
         return self._selector.to_tuya(value)
 
-    def _raw_value(self, device: Any) -> Any | None:
-        """Read the raw device value without the inner wrapper's validation.
-
-        The DictSelector is the authoritative value mapping. The cloud enum
-        range can be wrong (e.g. ``relay_status`` reports ``on`` while the spec
-        declares ``power_on``), so the value must be mapped directly instead of
-        being rejected by the inner ``EnumTypeInformation`` first.
-        """
-        status = getattr(device, "status", {}) or {}
-        if self.dpcode is not None and self.dpcode in status:
-            return status[self.dpcode]
-        if self.dp_id is not None and str(self.dp_id) in status:
-            return status[str(self.dp_id)]
-        return None
-
     def read_device_status(self, device: Any) -> str | None:
-        """Read the raw value and map it through the DictSelector."""
+        """Map the raw value directly because the cloud enum range can be wrong."""
         raw = self._raw_value(device)
         return None if raw is None else self._to_ha(raw)
 
@@ -222,13 +220,7 @@ class DictSelectorWrapper(DecoratorWrapper[str]):
         same reason as ``read_device_status``: the cloud enum range can be
         wrong, so the mapped value must be sent as-is.
         """
-        return [
-            {
-                "code": self.dpcode,
-                "dp_id": self.dp_id,
-                "value": self._to_raw(value),
-            }
-        ]
+        return self._raw_command(self._to_raw(value))
 
 
 class ScalingIntegerWrapper(DecoratorWrapper[float]):
@@ -570,10 +562,13 @@ class ColorTempWrapper(DecoratorWrapper[int]):
 
 
 class StringColorWrapper(DecoratorWrapper[tuple[float, float, int]]):
-    """Wraps a light color DP: string (v1/v2/base64) <-> (hue, sat, brightness).
+    """Wrap a light colour DP: string (v1/v2/base64) <-> (hue, sat, brightness).
 
-    Encapsulates the light platform's color encode/decode (``__to_color*`` /
-    ``__from_color*``). Brightness is normalized to the Home Assistant 0..255
+    Read and write the local colour string directly, bypassing the inner
+    wrapper's validation. Cloud specs may declare these DPs as Json, Raw or
+    String, but the local protocol always carries a string.
+
+    Brightness is normalised to the Home Assistant 0..255
     scale on read and accepted in 0..255 on write (like core's
     ``ColorDataWrapper``), remapping through the device's lower..upper range
     internally. ``use_raw`` selects the base64 4-byte HHSL format; otherwise
@@ -596,15 +591,17 @@ class StringColorWrapper(DecoratorWrapper[tuple[float, float, int]]):
         self._use_raw = use_raw
 
     def read_device_status(self, device: Any) -> tuple[float, float, int] | None:
-        raw = self._read_inner(device)
+        """Decode the local colour string directly from the device status."""
+        raw = self._raw_value(device)
         return None if raw is None else self.decode(raw)
 
     def get_update_commands(
         self, device: Any, value: tuple[float, float, int]
     ) -> list[dict[str, Any]]:
+        """Encode a local colour string and send it without cloud validation."""
         hue, sat, brightness = value
-        current = self._read_inner(device)
-        return self._write_inner(device, self.encode(hue, sat, brightness, current))
+        current = self._raw_value(device)
+        return self._raw_command(self.encode(hue, sat, brightness, current))
 
     def _brightness_to_ha(self, value: int) -> int:
         """Remap a raw device brightness to the Home Assistant 0..255 scale."""
