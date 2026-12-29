@@ -648,6 +648,10 @@ class TuyaDevice(TuyaListener, ContextualLogger):
                         self._connect_subdevices()
                     )
 
+            # Devices close a silent connection after about 30 seconds, so every
+            # device needs this, not only gateways. The awaits above can lose the
+            # connection, in which case there is no interface left to keep alive.
+            if self.connected:
                 self._interface.keep_alive(len(self.sub_devices) > 0)
 
         # If not connected try to handle the errors.
