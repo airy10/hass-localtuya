@@ -149,7 +149,7 @@ async def async_setup(hass: HomeAssistant, config: dict):
         """Update address of device if it has changed."""
         device_ip = device["ip"]
         device_id = device["gwId"]
-        product_key = device["productKey"]
+        product_key = device.get("productKey")
         # If device is not in cache, check if a config entry exists
         entry: ConfigEntry = async_config_entry_by_device_id(hass, device_id)
 
@@ -186,9 +186,13 @@ async def async_setup(hass: HomeAssistant, config: dict):
             if dev_id not in new_devices:
                 continue
             dev_entry = new_devices[dev_id]
-            if host != device_ip or (
-                (p_key := dev_entry.get(CONF_PRODUCT_KEY)) and p_key != product_key
-            ):
+            product_key_changed = (
+                isinstance(product_key, str)
+                and bool(product_key)
+                and bool(dev_entry.get(CONF_PRODUCT_KEY))
+                and dev_entry[CONF_PRODUCT_KEY] != product_key
+            )
+            if host != device_ip or product_key_changed:
                 # Deep-copy: async_update_entry must be able to diff old vs new
                 # data; mutating entry.data in place breaks that.
                 new_devices[dev_id] = dev_entry = dict(dev_entry)
@@ -197,7 +201,7 @@ async def async_setup(hass: HomeAssistant, config: dict):
                     dev_entry[CONF_HOST] = device_ip
                     device_cache[device_id][dev_id] = device_ip
 
-                if (p_key := dev_entry.get(CONF_PRODUCT_KEY)) and p_key != product_key:
+                if product_key_changed:
                     updated = True
                     dev_entry[CONF_PRODUCT_KEY] = product_key
         # Update settings if something changed, otherwise try to connect. Updating
@@ -211,6 +215,7 @@ async def async_setup(hass: HomeAssistant, config: dict):
             new_data[ATTR_UPDATED_AT] = str(int(time.time() * 1000))
             hass.config_entries.async_update_entry(entry, data=new_data)
 
+    @callback
     def _shutdown(event):
         """Clean up resources when shutting down."""
         discovery.close()
@@ -233,7 +238,11 @@ async def async_setup(hass: HomeAssistant, config: dict):
         await discovery.start()
         hass.data[DOMAIN][DATA_DISCOVERY] = discovery
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _shutdown)
+        hass.async_create_background_task(
+            discovery.async_discover(hass), "localtuya-initial-discovery"
+        )
     except Exception:  # pylint: disable=broad-except
+        discovery.close()
         _LOGGER.exception("failed to set up discovery")
 
     return True
