@@ -966,21 +966,18 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
                 placeholders.update(
                     {"for_device": f"for Sub-Device `{dev_id}.NodeID {self.nodeID}`"}
                 )
-            if dev_id in cloud_devs:
-                cloud_local_key = cloud_devs[dev_id].get(CONF_LOCAL_KEY)
-                if defaults[CONF_LOCAL_KEY] != cloud_local_key:
-                    _LOGGER.info(
-                        "New local_key detected: new %s vs old %s",
-                        cloud_local_key,
-                        defaults[CONF_LOCAL_KEY],
-                    )
-                    defaults[CONF_LOCAL_KEY] = cloud_devs[dev_id].get(CONF_LOCAL_KEY)
-                    note = "\nNOTE: a new local_key has been retrieved using cloud API"
-                    placeholders = {"for_device": f" for device `{dev_id}`.{note}"}
-                    if self.nodeID:
-                        placeholders = {
-                            "for_device": f" for sub-device `{dev_id}.\nNodeID {self.nodeID}.{note}`"
-                        }
+            # Only a usable cloud key may replace the stored one: devices the
+            # cloud lists without a key (e.g. BLE mesh gateways) must keep it.
+            cloud_local_key = cloud_devs.get(dev_id, {}).get(CONF_LOCAL_KEY)
+            if cloud_local_key and defaults[CONF_LOCAL_KEY] != cloud_local_key:
+                _LOGGER.info("New local_key retrieved from the cloud for %s", dev_id)
+                defaults[CONF_LOCAL_KEY] = cloud_local_key
+                note = "\nNOTE: a new local_key has been retrieved using cloud API"
+                placeholders = {"for_device": f" for device `{dev_id}`.{note}"}
+                if self.nodeID:
+                    placeholders = {
+                        "for_device": f" for sub-device `{dev_id}.\nNodeID {self.nodeID}.{note}`"
+                    }
             schema = schema_suggested_values(options_schema(self.entities), **defaults)
         else:
             # user_in will restore input if an error occurred instead of clears all fields.
@@ -1003,9 +1000,11 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
                 defaults[CONF_DEVICE_ID] = user_in.get(
                     CONF_DEVICE_ID
                 ) or self.device_data.get(CONF_DEVICE_ID, "")
-                defaults[CONF_LOCAL_KEY] = user_in.get(
-                    CONF_LOCAL_KEY
-                ) or self.device_data.get(CONF_LOCAL_KEY, "")
+                defaults[CONF_LOCAL_KEY] = (
+                    user_in.get(CONF_LOCAL_KEY)
+                    or self.device_data.get(CONF_LOCAL_KEY)
+                    or ""
+                )
                 defaults[CONF_FRIENDLY_NAME] = user_in.get(
                     CONF_FRIENDLY_NAME
                 ) or self.device_data.get(CONF_FRIENDLY_NAME, "")
@@ -1022,7 +1021,8 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
                 defaults[CONF_NODE_ID] = device.get(CONF_NODE_ID, None)
 
             if dev_id in cloud_devs:
-                defaults[CONF_LOCAL_KEY] = cloud_devs[dev_id].get(CONF_LOCAL_KEY)
+                if cloud_local_key := cloud_devs[dev_id].get(CONF_LOCAL_KEY):
+                    defaults[CONF_LOCAL_KEY] = cloud_local_key
                 defaults[CONF_FRIENDLY_NAME] = cloud_devs[dev_id].get(CONF_NAME)
 
             # The host/IP address is meaningless for BLE devices, drop the
@@ -1393,13 +1393,16 @@ async def setup_localtuya_devices(
         # Skip configured devices.
         if dev_id in configured_Devices:
             continue
-        if dev_cloud_data := devices_cloud_data.get(dev_id):
+        if (dev_cloud_data := devices_cloud_data.get(dev_id)) is not None:
+            if not (local_key := dev_cloud_data.get(CONF_LOCAL_KEY)):
+                update_fails(dev_id, "no local key available from the cloud")
+                continue
             # Create localtuya devices data and store them into devices_config.
             device_data = {
                 CONF_FRIENDLY_NAME: dev_cloud_data.get(CONF_NAME, dev_id),
                 CONF_DEVICE_ID: dev_id,
                 CONF_HOST: data[CONF_TUYA_IP],
-                CONF_LOCAL_KEY: dev_cloud_data.get(CONF_LOCAL_KEY),
+                CONF_LOCAL_KEY: local_key,
                 CONF_PROTOCOL_VERSION: data[CONF_TUYA_VERSION],
                 CONF_ENABLE_DEBUG: False,
                 CONF_NODE_ID: dev_cloud_data.get(CONF_NODE_ID),
@@ -1514,6 +1517,8 @@ def mergeDevicesList(localList: dict, cloudList: dict, addSubDevices=True) -> di
                     continue
 
                 gateway = get_gateway_by_deviceid(_devID, cloudList)
+                if gateway is None:
+                    continue
                 local_gw = localList.get(gateway.id)
                 if local_gw:
                     # Create a data for sub_device [cloud and local gateway] to merge it with discovered devices.

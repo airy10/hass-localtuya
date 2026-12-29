@@ -315,9 +315,7 @@ class SharingCloud:
             else:
                 return "device_list_failed", f"session_error: {last_err}"
 
-        self.device_list = {}
-        for device in manager.device_map.values():
-            self.device_list[device.id] = self._device_to_dict(device)
+        self._refresh_device_list(manager)
         _LOGGER.info("Sharing cloud connected (%d devices)", len(self.device_list))
         return True, "ok"
 
@@ -329,10 +327,32 @@ class SharingCloud:
         if (err := await self._update_device_cache_with_retry(manager)) is not None:
             return err
 
-        self.device_list = {}
-        for device in manager.device_map.values():
-            self.device_list[device.id] = self._device_to_dict(device)
+        self._refresh_device_list(manager)
         return "ok"
+
+    def _refresh_device_list(self, manager) -> None:
+        """Rebuild ``device_list`` from the SDK's ``device_map``.
+
+        Each device is converted on its own, so one malformed or unsupported
+        ``CustomerDevice`` is skipped instead of aborting the whole inventory.
+        The new list replaces the previous one in a single assignment, so a
+        failure part-way never leaves a half-built ``device_list`` behind.
+        The skip is logged with the device id and the error type only: the
+        SDK object (and some error messages) would expose its ``local_key``.
+        """
+        devices: dict[str, dict[str, Any]] = {}
+        for device in list(manager.device_map.values()):
+            try:
+                device_dict = self._device_to_dict(device)
+            except Exception as err:  # pylint: disable=broad-except
+                _LOGGER.warning(
+                    "Skipping unsupported Tuya cloud device %s (%s)",
+                    getattr(device, "id", "<no id>"),
+                    type(err).__name__,
+                )
+                continue
+            devices[device_dict["id"]] = device_dict
+        self.device_list = devices
 
     async def _update_device_cache_with_retry(self, manager) -> str | None:
         """Run ``update_device_cache``, retrying transient boot-time failures.
@@ -395,14 +415,26 @@ class SharingCloud:
 
     @staticmethod
     def _device_to_dict(device) -> dict[str, Any]:
-        """Map a sharing ``CustomerDevice`` to the localtuya device shape."""
+        """Map a sharing ``CustomerDevice`` to the localtuya device shape.
+
+        The SDK builds ``CustomerDevice`` straight from the API payload, so a
+        field the cloud omits is a missing attribute, not ``None`` (e.g. BLE
+        mesh gateways have no ``local_key``). Only ``id`` is required; a
+        missing, null or empty ``local_key`` becomes ``None`` so consumers can
+        test it for truthiness.
+
+        Raises:
+            ValueError: the device has no id.
+        """
+        if not (device_id := getattr(device, "id", None)):
+            raise ValueError("cloud device without id")
         return {
-            "id": device.id,
-            "name": device.name,
-            "local_key": device.local_key,
-            "category": device.category,
-            "product_id": device.product_id,
-            "product_name": device.product_name,
+            "id": device_id,
+            "name": getattr(device, "name", None) or device_id,
+            "local_key": getattr(device, "local_key", None) or None,
+            "category": getattr(device, "category", "") or "",
+            "product_id": getattr(device, "product_id", "") or "",
+            "product_name": getattr(device, "product_name", "") or "",
             "model": getattr(device, "model", "") or "",
             "uuid": getattr(device, "uuid", ""),
             "online": getattr(device, "online", False),

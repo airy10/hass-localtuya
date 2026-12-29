@@ -99,18 +99,20 @@ from ..const import (
 GATEWAY = NamedTuple("Gateway", [("id", str), ("data", dict)])
 
 
-def get_gateway_by_deviceid(device_id: str, cloud_data: dict) -> GATEWAY:
-    """Return the gateway (id, data) of the sub-deviceID if existed in cloud_data."""
+def get_gateway_by_deviceid(device_id: str, cloud_data: dict) -> GATEWAY | None:
+    """Find a gateway with the same usable local key as the sub-device."""
+    if not (local_key := (cloud_data.get(device_id) or {}).get(CONF_LOCAL_KEY)):
+        return None
 
-    if sub_device := cloud_data.get(device_id):
-        for dev_id, dev_data in cloud_data.items():
-            # Get gateway Assuming the LocalKey is the same gateway LocalKey!
-            if (
-                dev_id != device_id
-                and not dev_data.get(CONF_NODE_ID)
-                and dev_data.get(CONF_LOCAL_KEY) == sub_device.get(CONF_LOCAL_KEY)
-            ):
-                return GATEWAY(dev_id, dev_data)
+    for dev_id, dev_data in cloud_data.items():
+        if (
+            dev_id != device_id
+            and not dev_data.get(CONF_NODE_ID)
+            and dev_data.get(CONF_LOCAL_KEY) == local_key
+        ):
+            return GATEWAY(dev_id, dev_data)
+
+    return None
 
 
 ###############################
